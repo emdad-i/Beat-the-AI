@@ -5,40 +5,85 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  id-token: write
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    environment:
+      name: production
     steps:
       - name: Checkout code
         uses: actions/checkout@v3
 
-      - name: Copy files via SSH
-        uses: appleboy/scp-action@v0.1.4
-        with:
-          host: ${{ vars.SERVER_IP }}
-          username: ${{ vars.SERVER_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          port: ${{ vars.SSH_PORT }}
-          source: "."
-          target: "/home/${{ vars.SERVER_USER }}/beat-the-ai"
+      - name: Check required configuration
+        env:
+          TELEPORT_PROXY: ${{ vars.TELEPORT_PROXY }}
+          TELEPORT_NODE: ${{ vars.TELEPORT_NODE }}
+          TELEPORT_SSH_USER: ${{ vars.TELEPORT_SSH_USER }}
+          TELEPORT_JOIN_TOKEN: ${{ secrets.TELEPORT_JOIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in TELEPORT_PROXY TELEPORT_NODE TELEPORT_SSH_USER \
+                      TELEPORT_JOIN_TOKEN; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing required configuration: ${name}"
+              missing=1
+            fi
+          done
+          exit "$missing"
 
-      - name: Deploy via SSH
-        uses: appleboy/ssh-action@v0.1.10
+      - name: Install Teleport clients
+        uses: teleport-actions/setup@v2
         with:
-          host: ${{ vars.SERVER_IP }}
-          username: ${{ vars.SERVER_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          port: ${{ vars.SSH_PORT }}
-          script: |
-            cd /home/${{ vars.SERVER_USER }}/beat-the-ai
-            loginctl enable-linger ${{ vars.SERVER_USER }}
-            podman stop beat-the-ai || true
-            podman rm -f beat-the-ai || true
-            podman build -t beat-the-ai .
-            podman run -d \
-              --name beat-the-ai \
-              -p 5001:5001 \
-              --restart always \
-              -e OPENAI_API_KEY="${{ secrets.OPENAI_API_KEY }}" \
-              beat-the-ai
-            podman image prune -f
+          version: auto
+          proxy: ${{ vars.TELEPORT_PROXY }}
+
+      - name: Authenticate with GitHub OIDC
+        id: auth
+        uses: teleport-actions/auth@v2
+        with:
+          proxy: ${{ vars.TELEPORT_PROXY }}
+          token: ${{ secrets.TELEPORT_JOIN_TOKEN }}
+          certificate-ttl: 1h
+          anonymous-telemetry: 1
+
+      - name: Copy files via Teleport
+        env:
+          TELEPORT_NODE: ${{ vars.TELEPORT_NODE }}
+          TELEPORT_SSH_USER: ${{ vars.TELEPORT_SSH_USER }}
+        run: |
+          set -euo pipefail
+          target="${TELEPORT_SSH_USER}@${TELEPORT_NODE}"
+          remote_dir="/home/${TELEPORT_SSH_USER}/beat-the-ai"
+          tsh -i "${{ steps.auth.outputs.identity-file }}" \
+            ssh "$target" "mkdir -p -- '$remote_dir'"
+          tsh -i "${{ steps.auth.outputs.identity-file }}" \
+            scp -r . "$target:$remote_dir"
+
+      - name: Deploy via Teleport
+        env:
+          TELEPORT_NODE: ${{ vars.TELEPORT_NODE }}
+          TELEPORT_SSH_USER: ${{ vars.TELEPORT_SSH_USER }}
+        run: |
+          set -euo pipefail
+          target="${TELEPORT_SSH_USER}@${TELEPORT_NODE}"
+          tsh -i "${{ steps.auth.outputs.identity-file }}" \
+            ssh "$target" 'bash -s' <<DEPLOY
+          set -e
+          cd "/home/${TELEPORT_SSH_USER}/beat-the-ai"
+          loginctl enable-linger "${TELEPORT_SSH_USER}"
+          podman stop beat-the-ai || true
+          podman rm -f beat-the-ai || true
+          podman build -t beat-the-ai .
+          podman run -d \
+            --name beat-the-ai \
+            -p 5001:5001 \
+            --restart always \
+            -e OPENAI_API_KEY="${{ secrets.OPENAI_API_KEY }}" \
+            beat-the-ai
+          podman image prune -f
+          DEPLOY
